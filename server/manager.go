@@ -286,6 +286,8 @@ type Manager struct {
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	jepa        *jepaLink              // world model, nil while it is off (jepa.go); set once by NewManager
+	stagnation  *stagnationLink        // traffic stagnation detector (stagnation.go); set once by NewManager
+	engine      atomic.Pointer[Engine] // running engine, set by NewEngine
 
 	taskUserAgents config.TaskUserAgents // existing tasks verified at startup
 
@@ -622,6 +624,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			// pins the connection so the proxy's own dial of the target is
 			// made by the task egress policy.
 			agent.SetSandboxRecordingProxy(tr.ProxyAddr(), tr.PinUpstream)
+			agent.SetRecordingProxyTaskURL(tr.TaskProxyURL)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -668,6 +671,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
 	m.startJepa(jepaCfg)
+	m.startStagnation()
 	return m, nil
 }
 
@@ -1203,6 +1207,9 @@ func (m *Manager) Close() error {
 	// Before the lock: the last signals of the engine read the task list.
 	if m.jepa != nil {
 		m.jepa.close()
+	}
+	if m.stagnation != nil {
+		m.stagnation.stop()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2398,9 +2405,16 @@ func (t *Task) Notify() {
 // round so it can spell out which intent finished (+ its output). Events pile up
 // (debounce) until the round drains them via drainTriggers.
 func (t *Task) NotifyDone(intentID int64) {
+	t.NotifyDoneWithResult(intentID, 0)
+}
+
+// NotifyDoneWithResult is NotifyDone carrying the exact result activity so a
+// retry publishing before the planner renders cannot be attributed to an older
+// completion wake-up.
+func (t *Task) NotifyDoneWithResult(intentID, resultActivityID int64) {
 	if intentID > 0 {
 		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID})
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID, ResultActivityID: resultActivityID})
 		t.trigMu.Unlock()
 	}
 	t.Notify()
